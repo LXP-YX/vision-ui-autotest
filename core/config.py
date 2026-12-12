@@ -77,7 +77,9 @@ def _default_env() -> dict:
             sys.path.insert(0, str(backend))
         from db import SessionLocal, TestEnv  # type: ignore
         with SessionLocal() as s:
-            env = s.query(TestEnv).filter(TestEnv.is_default == True).first()  # noqa: E712
+            # 默认环境可能被重复勾选，按 id 升序取第一条保证结果确定
+            env = (s.query(TestEnv).filter(TestEnv.is_default == True)  # noqa: E712
+                   .order_by(TestEnv.id).first())
             if not env:
                 env = s.query(TestEnv).order_by(TestEnv.id).first()
             if env:

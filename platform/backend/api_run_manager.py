@@ -38,6 +38,8 @@ class ApiRunSession:
 
 # run_id -> ApiRunSession
 _SESSIONS: Dict[int, ApiRunSession] = {}
+# 会话结束后保留时长（秒），供 WebSocket 晚连/重连补拿 done 事件
+_SESSION_TTL_S = 1800.0
 
 
 def start_api_run(run_id: int, scenario: dict) -> ApiRunSession:
@@ -64,6 +66,8 @@ def start_api_run(run_id: int, scenario: dict) -> ApiRunSession:
             _update_run(run_id, status="error", error=str(e), ended_at=datetime.now())
         finally:
             session.finished.set()
+            # 延时清理，避免 _SESSIONS 无界增长
+            threading.Timer(_SESSION_TTL_S, _SESSIONS.pop, args=(run_id, None)).start()
 
     threading.Thread(target=_worker, daemon=True).start()
     return session

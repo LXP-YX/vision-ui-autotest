@@ -354,6 +354,7 @@
 import { ref, reactive, computed, onMounted } from 'vue'
 import axios from 'axios'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { wsUrl } from '../apiAuth'
 import { Delete, Search } from '@element-plus/icons-vue'
 import ApiResultDetail from '../components/ApiResultDetail.vue'
 import { useIdSort } from '../composables/useIdSort'
@@ -607,8 +608,7 @@ async function runScenario(row) {
 }
 
 function openWs(id) {
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-  const ws = new WebSocket(`${proto}://${location.host}/ws/api-runs/${id}`)
+  const ws = new WebSocket(wsUrl(`/ws/api-runs/${id}`))
   ws.onmessage = (ev) => {
     const { kind, payload } = JSON.parse(ev.data)
     if (kind === 'step') {

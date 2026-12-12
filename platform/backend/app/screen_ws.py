@@ -25,7 +25,11 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 _ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
+_BACKEND = Path(__file__).resolve().parent.parent
+if str(_BACKEND) not in sys.path:
+    sys.path.insert(0, str(_BACKEND))
 
+from auth import ws_authorized  # noqa: E402
 from core_app.drivers.android import adb as adb_bridge  # noqa: E402
 from . import ios_tools  # noqa: E402
 
@@ -185,6 +189,9 @@ async def ws_app_screen(ws: WebSocket, device_id: str, platform: str = "android"
 
     platform 查询参数：android（默认，ADB 采集）/ ios（xcrun 采集）。
     """
+    if not ws_authorized(ws):
+        await ws.close(code=1008)
+        return
     await _manager.subscribe(device_id, ws, platform)
     try:
         # 下行纯推帧；保持连接，直到客户端断开

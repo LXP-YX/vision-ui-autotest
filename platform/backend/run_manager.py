@@ -56,10 +56,21 @@ class RunSession:
 
 # run_id -> RunSession
 _SESSIONS: Dict[int, RunSession] = {}
+# 会话结束后保留时长（秒），供 WebSocket 晚连/重连补拿 done 事件
+_SESSION_TTL_S = 1800.0
 
 
-def start_run(run_id: int, case: dict) -> RunSession:
-    """起后台线程执行用例，立即返回会话（不阻塞）。"""
+def _schedule_cleanup(run_id: int) -> None:
+    """会话结束后延时清理，避免 _SESSIONS 无界增长。"""
+    threading.Timer(_SESSION_TTL_S, _SESSIONS.pop, args=(run_id, None)).start()
+
+
+def start_run(run_id: int, case: dict, target: dict | None = None) -> RunSession:
+    """起后台线程执行用例，立即返回会话（不阻塞）。
+
+    target: APP 运行时目标覆盖（platform/device_serial/app_package/app_activity），
+            WEB 用例忽略。
+    """
     session = RunSession(run_id, case)
     _SESSIONS[run_id] = session
 
@@ -67,7 +78,7 @@ def start_run(run_id: int, case: dict) -> RunSession:
         _update_run(run_id, status="running", started_at=datetime.now())
         try:
             result = run_any_case(case, emit=session.emit, run_id=run_id,
-                                  cancel_event=session.cancelled)
+                                  cancel_event=session.cancelled, target=target)
             session.result = result
             final_status = result["status"]
             _update_run(
@@ -84,6 +95,7 @@ def start_run(run_id: int, case: dict) -> RunSession:
             _update_run(run_id, status="error", error=str(e), ended_at=datetime.now())
         finally:
             session.finished.set()
+            _schedule_cleanup(run_id)
 
     threading.Thread(target=_worker, daemon=True).start()
     return session

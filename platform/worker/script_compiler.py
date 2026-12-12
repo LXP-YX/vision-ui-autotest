@@ -22,6 +22,7 @@ from core.llm_client import LLMError, get_client
 
 # 脚本文件开头的固定样板（不依赖 LLM，直接内嵌）
 _SCRIPT_HEADER = '''\
+# VUA_SCRIPT_VERSION: 2
 import sys
 import json
 import os
@@ -191,7 +192,6 @@ _SYSTEM = """\
 ```python
 def run():
     emit("step", index=0, text="步骤文本", state="running")
-    time.sleep(1)  # 等待页面/弹框加载完成
     # ... 执行代码（8 空格，在 with 块内）...
     # expect() 断言
     emit("step", index=0, text="步骤文本", state="passed", detail="描述")
@@ -223,7 +223,7 @@ def run():
 ### 超时设置
 - `page.goto()`：`wait_until="domcontentloaded"`
 - 关键等待：timeout=10000（10s），登录页等导航出现：timeout=15000
-- 不要使用 `page.pause()` 或无意义的轮询，一律状态等待；每步开头的 `time.sleep(1)` 除外
+- 不要使用 `page.pause()`、无意义的轮询或 `time.sleep`，一律状态等待（`wait_for_selector` / `expect`）
 
 ### 完整模板
 ```python
@@ -236,7 +236,6 @@ def run():
         token = ""
 
         emit("step", index=0, text="登录系统", state="running")
-        time.sleep(1)
         page.goto(BASE_URL, wait_until="domcontentloaded")
         if USERNAME and PASSWORD:
             # 有账号密码才走填表登录；否则依赖站点会话/免登，直接等就绪判据
@@ -630,7 +629,6 @@ def compile_from_trace(case: dict, trace: list[dict]) -> Optional[str]:
         parallels = entry.get("parallel") or []
 
         body_lines.append(f"        emit(\"step\", index={idx}, text={json.dumps(step_text, ensure_ascii=False)}, state=\"running\")")
-        body_lines.append("        time.sleep(1)")
 
         code = _trace_entry_to_code(entry, idx)
 

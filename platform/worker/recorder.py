@@ -726,7 +726,6 @@ def adapt_codegen_script(raw_script: str, case_steps: list[str]) -> Optional[str
             f"        emit(\"step\", index={step_idx}, "
             f"text={_json.dumps(s_text, ensure_ascii=False)}, state=\"running\")"
         )
-        result_body.append("        time.sleep(1)")
         # 原始操作行（原封不动）
         for i in range(s_start, s_end + 1):
             result_body.append(normalized[i])

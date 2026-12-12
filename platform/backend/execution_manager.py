@@ -45,8 +45,18 @@ class ExecutionSession:
         # 有界队列，满时按类型丢弃（frame/log 优先丢，step/done 保留）
         self.events: "queue.Queue[dict]" = queue.Queue(maxsize=500)
         self.finished = threading.Event()
+        # 批量取消：会话级信号 + 当前用例级信号（取消当前正在跑的用例）
+        self.cancelled = threading.Event()
+        self.current_cancel: threading.Event | None = None
         self.push_frames = False  # 有 WS 客户端连着时置 True
         self.result: dict | None = None
+
+    def cancel(self) -> None:
+        """请求取消：置会话信号，并同步置当前用例信号让正在执行的用例尽快中止。"""
+        self.cancelled.set()
+        current = self.current_cancel
+        if current is not None:
+            current.set()
 
     def emit(self, kind: str, payload: dict) -> None:
         # frame 事件仅当有 WS 客户端时才推；队列满时丢弃低优先级事件
@@ -73,6 +83,15 @@ _SESSIONS_LOCK = threading.Lock()
 def get_session(run_id: int) -> ExecutionSession | None:
     with _SESSIONS_LOCK:
         return _SESSIONS.get(run_id)
+
+
+def cancel_execution_run(run_id: int) -> bool:
+    """取消一次批量执行：中止当前用例并跳过剩余用例。"""
+    session = get_session(run_id)
+    if session is None:
+        return False
+    session.cancel()
+    return True
 
 
 def start_execution_run(
@@ -107,7 +126,8 @@ def _run_template(session: ExecutionSession) -> None:
     run_id = session.run_id
     cases = session.template_snapshot.get("cases", [])
     total = len(cases)
-    summary = {"total": total, "passed": 0, "failed": 0, "skipped": 0, "timeout": 0, "error": 0}
+    summary = {"total": total, "passed": 0, "failed": 0, "skipped": 0,
+               "timeout": 0, "error": 0, "cancelled": 0}
 
     _update_run(run_id, status="running", started_at=datetime.now())
     session.emit("run_start", {"total": total})
@@ -116,6 +136,21 @@ def _run_template(session: ExecutionSession) -> None:
     for idx, case in enumerate(cases):
         # 先落一条 case_result（queued）以便前端能拿到 id
         cr_id = _create_case_result(run_id, idx, case)
+
+        if session.cancelled.is_set():
+            # 用户已取消整批：剩余用例全部跳过
+            _update_case_result(
+                cr_id,
+                status="skipped",
+                error="手动停止，跳过剩余用例",
+                ended_at=datetime.now(),
+            )
+            summary["skipped"] += 1
+            session.emit(
+                "case_end",
+                {"case_result_id": cr_id, "case_index": idx, "status": "skipped"},
+            )
+            continue
 
         if aborted:
             # 已中止：剩余用例标 skipped 并落库
@@ -163,12 +198,16 @@ def _run_template(session: ExecutionSession) -> None:
             # 步骤/心跳事件转发（frame 会被 push_frames 门控）
             session.emit(kind, enriched)
 
-        # 用子线程跑 run_case 以便 join(timeout)
+        # 用子线程跑 run_case 以便 join(timeout)；每条例用独立取消信号
         result_box: dict = {}
+        case_cancel = threading.Event()
+        session.current_cancel = case_cancel
 
         def _do_run():
             try:
-                result_box["result"] = run_any_case(case, emit=wrapped_emit)
+                result_box["result"] = run_any_case(
+                    case, emit=wrapped_emit, cancel_event=case_cancel
+                )
             except Exception as e:  # noqa: BLE001
                 result_box["error"] = str(e)
 
@@ -176,7 +215,16 @@ def _run_template(session: ExecutionSession) -> None:
         t.start()
         t.join(timeout=session.case_timeout)
 
+        timed_out_case = False
         if t.is_alive():
+            # 超时：先发取消信号让用例在下一个检查点自行退出，短暂等待；
+            # 仍不退才标 timeout（Playwright 内部状态会烂掉，不强杀线程）
+            timed_out_case = True
+            case_cancel.set()
+            t.join(timeout=5)
+
+        if t.is_alive():
+            session.current_cancel = None
             # 超时：不强杀线程（Playwright 内部状态会烂掉），标 timeout 让线程自己耗尽
             _update_case_result(
                 cr_id,
@@ -194,6 +242,8 @@ def _run_template(session: ExecutionSession) -> None:
             if session.on_failure == "abort":
                 aborted = True
             continue
+
+        session.current_cancel = None
 
         if "error" in result_box:
             _update_case_result(
@@ -219,6 +269,10 @@ def _run_template(session: ExecutionSession) -> None:
 
         result = result_box.get("result") or {}
         case_status = result.get("status", "unknown")
+        if timed_out_case and case_status == "cancelled":
+            # 超时触发的取消按超时统计，避免与「用户取消」混淆
+            case_status = "timeout"
+            result["error"] = f"单条超时（{session.case_timeout}s），已取消当前用例"
         # 截图从磁盘搬到 BLOB
         _save_screenshots_to_db(cr_id, result.get("screenshots") or [])
         _update_case_result(
@@ -233,6 +287,10 @@ def _run_template(session: ExecutionSession) -> None:
             summary["passed"] += 1
         elif case_status == "failed":
             summary["failed"] += 1
+        elif case_status == "cancelled":
+            summary["cancelled"] += 1
+        elif case_status == "timeout":
+            summary["timeout"] += 1
         else:
             summary["error"] += 1
 
@@ -249,8 +307,10 @@ def _run_template(session: ExecutionSession) -> None:
         if case_status != "passed" and session.on_failure == "abort":
             aborted = True
 
-    # 汇总 run 状态
-    if summary["failed"] + summary["error"] + summary["timeout"] > 0:
+    # 汇总 run 状态：用户取消优先；否则任一失败/错误/超时即 failed
+    if session.cancelled.is_set() or summary["cancelled"] > 0:
+        run_status = "cancelled"
+    elif summary["failed"] + summary["error"] + summary["timeout"] > 0:
         run_status = "failed"
     else:
         run_status = "passed"

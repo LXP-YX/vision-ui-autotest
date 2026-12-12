@@ -176,6 +176,7 @@
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import axios from 'axios'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { wsUrl } from '../apiAuth'
 import {
   Refresh, VideoPlay, Upload, Back, HomeFilled, Camera, Plus,
 } from '@element-plus/icons-vue'
@@ -270,9 +271,7 @@ let rafId = 0
 function startScreen() {
   if (!serial.value || !online.value) return
   stopScreen()
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-  wsScreen = new WebSocket(
-    `${proto}://${location.host}/ws/app/screen/${serial.value}?platform=${platform.value}`)
+  wsScreen = new WebSocket(wsUrl(`/ws/app/screen/${serial.value}`, { platform: platform.value }))
   wsScreen.binaryType = 'arraybuffer'
   const ctx = canvas.value?.getContext('2d')
   startRenderLoop(ctx)
@@ -581,7 +580,14 @@ async function runCase(row) {
   running.value = true; runCaseId.value = row.id; logs.value = []
   addLog(`▶ 开始执行「${row.name}」`)
   try {
-    const { data } = await axios.post(`/api/cases/${row.id}/run`)
+    // 运行目标按工作台当前选择下发：用例本身不落库 platform，双平台复用同一份步骤。
+    // 设备为空时由后端回退用例保存的 device_serial。
+    const { data } = await axios.post(`/api/cases/${row.id}/run`, {
+      platform: platform.value,
+      device_serial: serial.value || row.device_serial || '',
+      app_package: row.app_package || '',
+      app_activity: row.app_activity || '',
+    })
     runId.value = data.run_id
     openRunWs(data.run_id, row)
   } catch (e) {
@@ -592,8 +598,7 @@ async function runCase(row) {
 
 let wsRun = null
 function openRunWs(id, row) {
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-  wsRun = new WebSocket(`${proto}://${location.host}/ws/runs/${id}`)
+  wsRun = new WebSocket(wsUrl(`/ws/runs/${id}`))
   wsRun.binaryType = 'arraybuffer'
   wsRun.onmessage = (ev) => {
     // App 执行也推 frame（adb 截图），但左侧投屏已在显示设备画面，此处只处理事件

@@ -67,7 +67,9 @@ def _store_get(anchor: str, platform: Optional[str]) -> Optional[dict]:
     if not _DB_OK:
         return None
     with SessionLocal() as s:
-        rows = s.query(AppLocatorRow).filter(AppLocatorRow.anchor == anchor).all()
+        # 按 id 升序，重复行时结果确定
+        rows = (s.query(AppLocatorRow).filter(AppLocatorRow.anchor == anchor)
+                .order_by(AppLocatorRow.id).all())
         row = _pick_row(rows, platform)
         if not row or not row.selector:
             return None
@@ -86,8 +88,10 @@ def _store_save(anchor: str, locator: dict, strategy: str, hit: bool,
         return
     selector = json.dumps(locator, ensure_ascii=False)
     with SessionLocal() as s:
-        rows = s.query(AppLocatorRow).filter(AppLocatorRow.anchor == anchor).all()
-        row = _pick_row(rows, platform)
+        rows = (s.query(AppLocatorRow).filter(AppLocatorRow.anchor == anchor)
+                .order_by(AppLocatorRow.id).all())
+        # 只写「精确匹配本平台」的行：平台专属写入绝不覆盖全局行（避免跨平台串扰）
+        row = next((r for r in rows if r.platform == platform), None)
         if not row:
             row = AppLocatorRow(anchor=anchor, selector=selector, strategy=strategy,
                                 platform=platform)

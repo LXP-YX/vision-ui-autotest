@@ -105,9 +105,11 @@
       <el-table-column label="结束时间" width="170">
         <template #default="{ row }">{{ formatDt(row.ended_at) }}</template>
       </el-table-column>
-      <el-table-column label="操作" width="160">
+      <el-table-column label="操作" width="220">
         <template #default="{ row }">
           <el-button size="small" @click="toggleRunExpand(row)">详情</el-button>
+          <el-button v-if="row.status === 'running' || row.status === 'queued'"
+                     type="warning" plain size="small" @click="cancelRun(row)">停止</el-button>
           <el-button type="danger" plain size="small" @click="softDeleteRun(row)">删除</el-button>
         </template>
       </el-table-column>
@@ -212,6 +214,7 @@
 import { ref, onMounted, onBeforeUnmount, computed } from 'vue'
 import axios from 'axios'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { wsUrl } from '../apiAuth'
 
 // ------ 数据 ------
 const templates = ref([])
@@ -364,6 +367,23 @@ async function onRunExpand(row, expanded) {
   await fetchRunDetail(row.id)
 }
 
+async function cancelRun(row) {
+  try {
+    await ElMessageBox.confirm(
+      `确认停止执行 #${row.id}？当前用例会被中止，剩余用例跳过。`,
+      '停止确认',
+      { type: 'warning', confirmButtonText: '停止', cancelButtonText: '取消' }
+    )
+    await axios.post(`/api/execution-runs/${row.id}/cancel`)
+    ElMessage.success('取消信号已发送')
+    loadRuns()
+  } catch (e) {
+    if (e !== 'cancel' && e?.message !== 'cancel') {
+      ElMessage.error(`停止失败：${e?.response?.data?.detail || e.message}`)
+    }
+  }
+}
+
 async function softDeleteRun(row) {
   await ElMessageBox.confirm(
     `确认删除执行记录 #${row.id}？记录将被逻辑删除，超 7 天由系统物理清理。`,
@@ -385,9 +405,7 @@ async function openCaseDetail(cr) {
 // ------ WebSocket ------
 function openRunWs(runId) {
   if (ws) { try { ws.close() } catch (e) {} ws = null }
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-  const url = `${proto}://${location.host}/ws/execution-runs/${runId}`
-  ws = new WebSocket(url)
+  ws = new WebSocket(wsUrl(`/ws/execution-runs/${runId}`))
   ws.onmessage = ev => {
     let msg
     try { msg = JSON.parse(ev.data) } catch (e) { return }
@@ -405,20 +423,21 @@ function openRunWs(runId) {
 // ------ 显示辅助 ------
 function runStatusType(s) {
   return ({ passed: 'success', failed: 'danger', error: 'danger',
+            cancelled: 'info',
             running: 'warning', queued: 'info' })[s] || 'info'
 }
 function runStatusText(s) {
-  return ({ passed: '成功', failed: '失败', error: '异常',
+  return ({ passed: '成功', failed: '失败', error: '异常', cancelled: '已停止',
             running: '执行中', queued: '排队中' })[s] || s
 }
 function caseStatusType(s) {
   return ({ passed: 'success', failed: 'danger', error: 'danger',
-            timeout: 'danger', skipped: 'info',
+            timeout: 'danger', skipped: 'info', cancelled: 'info',
             running: 'warning', queued: 'info' })[s] || 'info'
 }
 function caseStatusText(s) {
   return ({ passed: '成功', failed: '失败', error: '异常',
-            timeout: '超时', skipped: '跳过',
+            timeout: '超时', skipped: '跳过', cancelled: '已停止',
             running: '执行中', queued: '排队中' })[s] || s
 }
 function formatDt(iso) {

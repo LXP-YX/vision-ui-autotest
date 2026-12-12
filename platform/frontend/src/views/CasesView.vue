@@ -232,10 +232,11 @@
         </template>
         <template v-else>
           <el-form-item label="目标页面">
-            <el-select v-model="exploreTop" placeholder="一级菜单" style="width:150px" @change="exploreSub=''">
+            <el-select v-model="exploreTop" placeholder="一级菜单" style="width:150px" @change="exploreSubs=[]">
               <el-option v-for="t in Object.keys(menuMap)" :key="t" :label="t" :value="t" />
             </el-select>
-            <el-select v-model="exploreSub" placeholder="二级菜单" style="width:150px;margin-left:8px">
+            <el-select v-model="exploreSubs" placeholder="二级菜单（可多选）" multiple collapse-tags
+                       style="width:220px;margin-left:8px">
               <el-option v-for="sub in (menuMap[exploreTop] || [])" :key="sub" :label="sub" :value="sub" />
             </el-select>
           </el-form-item>
@@ -309,6 +310,7 @@
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import axios from 'axios'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { wsUrl } from '../apiAuth'
 import { Delete, Top, Bottom, Connection, Aim } from '@element-plus/icons-vue'
 import { useIdSort } from '../composables/useIdSort'
 import { useMultiSelect } from '../composables/useMultiSelect'
@@ -340,7 +342,7 @@ const genReq = ref('')
 const genCount = ref(3)
 const generating = ref(false)
 const exploreTop = ref('')
-const exploreSub = ref('')
+const exploreSubs = ref([])
 // 站点菜单映射示例（页面探索生成的下拉提示用）：接入被测站点后按实际菜单修改
 const menuMap = {
   '系统设置': ['用户管理', '角色管理', '参数配置'],
@@ -607,8 +609,8 @@ async function doGenerate() {
   try {
     let data
     if (genMode.value === 'explore') {
-      if (!exploreTop.value || !exploreSub.value) { ElMessage.warning('请选择目标页面'); generating.value = false; return }
-      ;({ data } = await axios.post('/api/cases/explore', { top: exploreTop.value, sub: exploreSub.value, count: genCount.value }))
+      if (!exploreTop.value || !exploreSubs.value.length) { ElMessage.warning('请选择目标页面'); generating.value = false; return }
+      ;({ data } = await axios.post('/api/cases/explore', { top: exploreTop.value, subs: exploreSubs.value, count: genCount.value }))
     } else {
       if (!genReq.value.trim()) { ElMessage.warning('请填写需求描述'); generating.value = false; return }
       ;({ data } = await axios.post('/api/cases/generate', { requirement: genReq.value, count: genCount.value }))
@@ -652,8 +654,7 @@ async function runCase(row) {
 }
 
 function openWs(id) {
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-  const ws = new WebSocket(`${proto}://${location.host}/ws/runs/${id}`)
+  const ws = new WebSocket(wsUrl(`/ws/runs/${id}`))
   ws.binaryType = 'arraybuffer'  // 投屏帧走二进制帧（JPEG），省 base64 膨胀与解码
   const ctx = canvas.value?.getContext('2d')
   startRenderLoop(ctx)  // 启动 rAF 渲染循环（只画最新帧，节流到刷新率）

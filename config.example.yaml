@@ -12,6 +12,8 @@ browser:
     height: 900
   default_timeout_ms: 15000
   nav_timeout_ms: 30000
+  # 单条用例保存脚本执行的最长秒数；超时终止进程树并按「环境失败」判定（可回退自然语言执行）
+  script_timeout_s: 600
 
 # 截图 / 报告目录
 screenshot_dir: "screenshots"
@@ -34,7 +36,9 @@ api:
 site:
   base_url: "https://your-site.example.com/login"   # 旧的 login_path 仍可识别，会自动并到 base_url
 
-# 站点账号（建议 ${ENV_VAR} 注入，不要提交明文）
+# 站点账号（可选，仅单机模式自动登录用；建议 ${ENV_VAR} 注入，不要提交明文）
+# 平台环境下账号由站点会话/免登状态承担，不在此配置。
+# 填了账号时：执行会自动判断是否存在登录表单——有表单才登录，无表单直接跳过登录。
 account:
   username: "${SITE_USERNAME}"
   password: "${SITE_PASSWORD}"
@@ -50,10 +54,18 @@ database:
   name: "vision_ui_autotest"
   charset: "utf8mb4"
 
-# APP 自动化 —— iOS（Appium/XCUITest）配置；Android 走 adb，无需本段
+# APP 自动化 —— 双平台统一 Appium：Android=UiAutomator2 / iOS=XCUITest
 # 前置条件：
 #   1) pip install Appium-Python-Client
-#   2) npm install -g appium && appium driver install xcuitest（Node 常驻 Appium Server）
-#   3) mac + Xcode 把 WebDriverAgent 编译安装到真机/模拟器（一次性）
+#   2) npm install -g appium
+#      Android: appium driver install uiautomator2（设备已连接 adb）
+#      iOS: appium driver install xcuitest（mac + Xcode 部署 WebDriverAgent）
+#   3) Appium Server 常驻（地址见下方 server_url）
 appium:
-  server_url: "http://127.0.0.1:4723"   # Appium Server 地址
+  server_url: "http://127.0.0.1:4723"   # Appium Server 地址（双平台共用）
+
+# ---- 平台部署相关环境变量（不在 yaml 中，按需设置）----
+# AUTOTEST_SECRET_KEY     大模型 API Key 的加密主密钥（或用 secrets/master.key）
+# AUTOTEST_API_TOKEN      可选 API 鉴权 Token；设置后 REST 需 Bearer 头、WS 需 ?token=
+# AUTOTEST_CORS_ORIGINS   逗号分隔的 CORS 来源白名单；不设等价 ["*"]
+# RECORDING_ENABLED=1     本机有头浏览器时启用录制功能（云端不设）

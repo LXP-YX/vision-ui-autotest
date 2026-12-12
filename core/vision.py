@@ -21,8 +21,12 @@ from playwright.sync_api import Page
 from core.llm_client import LLMError, get_client
 
 
-def _screenshot_b64(page: Page, scale: float = 0.4) -> tuple[str, int, int]:
-    """视口截图并按比例缩小 + 限制最大宽，返回 (base64, 原宽, 原高)。降低 VLM token/超时。"""
+def _screenshot_b64(page: Page, scale: float = 0.4) -> tuple[str, int, int, int, int]:
+    """视口截图并按比例缩小 + 限制最大宽。
+
+    返回 (base64, 发送图宽, 发送图高, 原图宽, 原图高)：像素坐标归一
+    必须用发送图尺寸，换算页面坐标用原图尺寸（= 视口）。降低 VLM token/超时。
+    """
     png = page.screenshot(full_page=False)
     try:
         from PIL import Image
@@ -30,15 +34,17 @@ def _screenshot_b64(page: Page, scale: float = 0.4) -> tuple[str, int, int]:
         w0, h0 = im.size
         # 目标宽度上限，过大图按比例缩到不超过 max_w
         max_w = 900
-        target_w = min(int(w0 * scale), max_w)
+        target_w = max(1, min(int(w0 * scale), max_w))
         ratio = target_w / w0
-        im = im.resize((target_w, int(h0 * ratio)))
+        sent_h = max(1, int(h0 * ratio))
+        im = im.resize((target_w, sent_h))
         buf = io.BytesIO()
         im.save(buf, "JPEG", quality=70)  # JPEG 比 PNG 小很多
-        return base64.b64encode(buf.getvalue()).decode(), w0, h0
+        return base64.b64encode(buf.getvalue()).decode(), target_w, sent_h, w0, h0
     except Exception:
         vp = page.viewport_size or {"width": 1440, "height": 900}
-        return base64.b64encode(png).decode(), vp["width"], vp["height"]
+        w, h = vp["width"], vp["height"]
+        return base64.b64encode(png).decode(), w, h, w, h
 
 
 def _parse_xy(text: str) -> Optional[tuple[float, float]]:
@@ -56,13 +62,28 @@ def _parse_xy(text: str) -> Optional[tuple[float, float]]:
         return None
 
 
+def _strict_bool(value) -> Optional[bool]:
+    """严格解析布尔值：无法明确判定时返回 None（由调用方按失败处理）。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if s in ("true", "yes", "1", "成立", "通过", "pass", "passed"):
+            return True
+        if s in ("false", "no", "0", "不成立", "未通过", "fail", "failed"):
+            return False
+    return None
+
+
 def locate(page: Page, description: str) -> Optional[str]:
     """视觉定位：返回为目标元素生成的稳定选择器；失败返回 None。
 
     流程：截图 → VLM 给归一化坐标 → 换算像素 → elementFromPoint 反查 →
     生成稳定选择器。
     """
-    img_b64, w0, h0 = _screenshot_b64(page)
+    img_b64, sent_w, sent_h, orig_w, orig_h = _screenshot_b64(page)
     prompt = (
         f"这是一张网页截图。请定位元素：{description}。\n"
         "只返回该元素中心点的归一化坐标（相对整图，范围 0~1），"
@@ -77,10 +98,10 @@ def locate(page: Page, description: str) -> Optional[str]:
     if not xy:
         return None
     x, y = xy
-    # 归一化到像素（若模型返回像素值 >1，则按图像宽高归一后再乘视口）
+    # 若模型返回像素值（>1），按「实际发送的图」尺寸归一，避免缩放导致偏移
     if x > 1 or y > 1:
-        x, y = x / w0, y / h0
-    vp = page.viewport_size or {"width": w0, "height": h0}
+        x, y = x / sent_w, y / sent_h
+    vp = page.viewport_size or {"width": orig_w, "height": orig_h}
     px, py = int(x * vp["width"]), int(y * vp["height"])
 
     selector = page.evaluate(_GEN_SELECTOR_JS, {"x": px, "y": py})
@@ -114,7 +135,7 @@ _GEN_SELECTOR_JS = """
 
 def assert_visual(page: Page, description: str) -> dict:
     """视觉断言：VLM 判定当前页面是否满足描述。返回 {passed, reason}。"""
-    img_b64, _, _ = _screenshot_b64(page)
+    img_b64 = _screenshot_b64(page)[0]
     prompt = (
         f"这是一张网页截图。请判断下面的断言是否成立：{description}。\n"
         '严格返回 JSON：{"passed":true/false,"reason":"简短理由"}，不要其他文字。'
@@ -128,9 +149,12 @@ def assert_visual(page: Page, description: str) -> dict:
     if m:
         try:
             d = json.loads(m.group(0))
-            return {"passed": bool(d.get("passed")), "reason": str(d.get("reason", ""))[:200]}
+            passed = _strict_bool(d.get("passed"))
+            if passed is None:
+                # 模型给了非法值：失败关闭，绝不猜测通过
+                return {"passed": False, "reason": f"VLM 返回无法判定：{reply[:200]}"}
+            return {"passed": passed, "reason": str(d.get("reason", ""))[:200]}
         except json.JSONDecodeError:
             pass
-    # 解析失败：按文本兜底判断
-    passed = ("true" in reply.lower()) or ("成立" in reply) or ("通过" in reply)
-    return {"passed": passed, "reason": reply[:200]}
+    # 解析失败：失败关闭（不做「通过」子串猜测，避免「未通过」被误判为通过）
+    return {"passed": False, "reason": f"VLM 返回无法解析：{reply[:200]}"}

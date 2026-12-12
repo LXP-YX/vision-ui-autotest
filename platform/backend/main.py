@@ -15,11 +15,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
-from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+
+from auth import http_authorized, ws_authorized
 
 from db import (
     ApiDefinition,
@@ -43,6 +45,7 @@ from api_run_manager import get_api_session, start_api_run
 from execution_manager import (
     get_session as get_execution_session,
     start_execution_run,
+    cancel_execution_run,
 )
 import record_manager
 
@@ -58,13 +61,27 @@ from app.screen_ws import router as app_screen_router  # noqa: E402
 
 app = FastAPI(title="vision-ui-autotest 自动化测试平台")
 
-# 本地开发：前端 dev server 与后端不同端口，放开 CORS
+@app.middleware("http")
+async def _api_auth(request: Request, call_next):
+    """AUTOTEST_API_TOKEN 设置后，/api/* 需带 token；未设置时保持原样。"""
+    if request.method != "OPTIONS" and request.url.path.startswith("/api/"):
+        if not http_authorized(request):
+            return JSONResponse({"detail": "未授权：缺少或错误的 API Token"}, status_code=401)
+    return await call_next(request)
+
+
+# CORS：默认放开（本地开发前端 dev server 与后端不同端口）；
+# 云端部署可用 AUTOTEST_CORS_ORIGINS 指定逗号分隔的来源白名单。
+# 放在鉴权之后注册，使 401 响应也带 CORS 头（Starlette 后注册的中间件在最外层）。
+_cors_env = os.environ.get("AUTOTEST_CORS_ORIGINS", "").strip()
+_cors_origins = [o.strip() for o in _cors_env.split(",") if o.strip()] or ["*"]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
 
 # App 路由在 StaticFiles mount("/") 之前注册，避免被前端 catch-all 吞掉
 app.include_router(app_router)
@@ -213,6 +230,11 @@ def copy_case(case_id: int):
             allow_risky=c.allow_risky,
             status="draft",
             source="human",
+            # APP 用例字段必须一并复制，否则副本会退化成 WEB 用例/丢失执行目标
+            driver_type=c.driver_type or "web",
+            app_package=c.app_package or "",
+            app_activity=c.app_activity or "",
+            device_serial=c.device_serial or "",
         )
         s.add(new_c)
         s.commit()
@@ -261,7 +283,8 @@ def generate(body: GenerateIn):
 
 class ExploreIn(BaseModel):
     top: str
-    sub: str
+    sub: str | None = None
+    subs: list[str] = []
     count: int = 3
 
 
@@ -281,9 +304,15 @@ def explore(body: ExploreIn):
     from explorer import explore_and_generate
     from core.llm_client import LLMError
 
+    pages = [s for s in (body.subs or ([body.sub] if body.sub else [])) if s]
+    if not pages:
+        raise HTTPException(400, "请至少选择一个要探索的页面")
+
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-            drafts = ex.submit(explore_and_generate, body.top, body.sub, body.count).result()
+            drafts = ex.submit(
+                explore_and_generate, body.top, body.sub, body.count, pages
+            ).result()
     except LLMError as e:
         raise HTTPException(502, f"页面探索生成失败：{e}")
     except Exception as e:  # noqa: BLE001
@@ -386,9 +415,25 @@ def approve_case(case_id: int):
 
 # ------------------------- 执行 -------------------------
 
+class CaseRunIn(BaseModel):
+    """运行目标覆盖（APP 用例专用；WEB 用例忽略）。
+
+    用例本身保持平台无关（不落库 platform），执行时由 App 工作台按当前选择传入，
+    同一份用例即可在 Android/iOS 设备间切换运行。
+    """
+    platform: str | None = None       # android|ios
+    device_serial: str | None = None  # 执行设备 serial / udid
+    app_package: str | None = None    # 被测 App 包名 / bundle_id
+    app_activity: str | None = None   # Android 启动 Activity，iOS 留空
+
+
 @app.post("/api/cases/{case_id}/run")
-def run(case_id: int):
-    """执行用例：统一走无头 + 实时投屏，无需选择模式。"""
+def run(case_id: int, body: CaseRunIn | None = None):
+    """执行用例：统一走无头 + 实时投屏，无需选择模式。
+
+    APP 用例可选带运行目标（platform/device_serial/app_package/app_activity），
+    不传时回退用例自身保存的字段。
+    """
     with SessionLocal() as s:
         c = s.get(TestCase, case_id)
         if not c:
@@ -400,7 +445,8 @@ def run(case_id: int):
         s.refresh(run_row)
         run_id = run_row.id
 
-    start_run(run_id, case_dict)
+    target = body.model_dump(exclude_none=True) if body else {}
+    start_run(run_id, case_dict, target=target)
     return {"run_id": run_id}
 
 
@@ -729,6 +775,9 @@ def set_default_test_env(env_id: int):
 @app.websocket("/ws/runs/{run_id}")
 async def ws_run(ws: WebSocket, run_id: int):
     """把某次运行的实时事件（step/frame/log/done）推给前端。"""
+    if not ws_authorized(ws):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     session = get_run_session(run_id)
     # 运行可能还没起线程，稍等重试拿会话
@@ -901,6 +950,9 @@ def record_stop(sid: int):
 @app.websocket("/ws/record/{sid}")
 async def ws_record(ws: WebSocket, sid: int):
     """录制事件下行：ready / record_action / record_log。上行仅支持 stop 指令。"""
+    if not ws_authorized(ws):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     if not _recording_enabled():
         await ws.send_json({"kind": "error", "payload": {"msg": "录制功能仅在本地部署可用"}})
@@ -1237,6 +1289,9 @@ def get_api_run(run_id: int):
 @app.websocket("/ws/api-runs/{run_id}")
 async def ws_api_run(ws: WebSocket, run_id: int):
     """把某次场景运行的实时事件（step/api/assert/log/done）推给前端。"""
+    if not ws_authorized(ws):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     session = get_api_session(run_id)
     for _ in range(50):
@@ -1592,6 +1647,15 @@ def get_execution_run(run_id: int):
         return run_dict
 
 
+@app.post("/api/execution-runs/{run_id}/cancel")
+def cancel_execution_run_api(run_id: int):
+    """取消正在执行的批量任务：中止当前用例并跳过剩余用例。"""
+    found = cancel_execution_run(run_id)
+    if not found:
+        raise HTTPException(404, "执行会话不存在或已结束")
+    return {"ok": True, "msg": "取消信号已发送"}
+
+
 @app.delete("/api/execution-runs/{run_id}")
 def soft_delete_execution_run(run_id: int):
     """逻辑删除：置 is_deleted=True + deleted_at=now，超 7 天由列表接口触发物理删。"""
@@ -1639,6 +1703,9 @@ def get_execution_screenshot(shot_id: int):
 @app.websocket("/ws/execution-runs/{run_id}")
 async def ws_execution_run(ws: WebSocket, run_id: int):
     """把某次模板执行的实时事件推给前端。"""
+    if not ws_authorized(ws):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     session = get_execution_session(run_id)
     # 会话可能还没起线程，稍等重试

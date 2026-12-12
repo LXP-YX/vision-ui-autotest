@@ -32,9 +32,29 @@ class LoginPage(BasePage):
     )
 
     def open(self) -> None:
-        """打开登录页（站点 URL 即打开地址）并等待用户名输入框出现。"""
+        """打开站点地址（即打开地址，一般是登录页）。
+
+        只负责导航，不强制等待登录表单：平台可能配置的是免登/已登录环境，
+        此时页面上没有用户名输入框，等待表单会导致 15s 无谓超时。
+        """
         self.page.goto(config.get("base_url").rstrip("/"), wait_until="domcontentloaded")
-        self.wait_visible(", ".join(self.USERNAME_SELECTORS), timeout=15_000)
+
+    def has_login_form(self, timeout: int = 3_000) -> bool:
+        """判断当前页面是否存在可见的登录表单（用户名输入框）。
+
+        用于「按需登录」：只有表单存在且配置了账号时才自动填表登录。
+        """
+        try:
+            self.page.locator(", ".join(self.USERNAME_SELECTORS)).first.wait_for(
+                state="visible", timeout=timeout
+            )
+            return True
+        except PWTimeout:
+            return False
+
+    def wait_ready(self, timeout: int = 15_000) -> None:
+        """等待站点进入就绪状态（顶部导航可见），不做登录动作。"""
+        self._wait_logged_in(timeout=timeout)
 
     def login(self, username: str, password: str) -> None:
         """执行登录：填账号密码 -> 点登录 -> 等顶部导航可见。"""

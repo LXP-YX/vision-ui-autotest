@@ -37,8 +37,9 @@ def _store_get(anchor: str, env_id: Optional[int] = None) -> Optional[str]:
     if not _DB_OK:
         return None
     with SessionLocal() as s:
-        q = s.query(LocatorRow).filter(LocatorRow.anchor == anchor)
-        row = q.filter(LocatorRow.env_id == env_id).first() if env_id else None
+        q = s.query(LocatorRow).filter(LocatorRow.anchor == anchor).order_by(LocatorRow.id)
+        # 环境专属行优先；否则回退全局行（按 id 升序，保证重复行时结果确定）
+        row = q.filter(LocatorRow.env_id == env_id).first() if env_id is not None else None
         if not row:
             row = q.filter(LocatorRow.env_id.is_(None)).first()
         return row.selector if row and row.selector else None
@@ -49,9 +50,11 @@ def _store_save(anchor: str, selector: str, strategy: str, hit: bool,
     if not _DB_OK:
         return
     with SessionLocal() as s:
-        q = s.query(LocatorRow).filter(LocatorRow.anchor == anchor)
-        row = q.filter(LocatorRow.env_id == env_id).first() if env_id else None
-        if not row:
+        q = s.query(LocatorRow).filter(LocatorRow.anchor == anchor).order_by(LocatorRow.id)
+        # 只写「精确匹配本环境」的行：环境专属写入绝不覆盖全局行（避免跨环境串扰）
+        if env_id is not None:
+            row = q.filter(LocatorRow.env_id == env_id).first()
+        else:
             row = q.filter(LocatorRow.env_id.is_(None)).first()
         if not row:
             row = LocatorRow(anchor=anchor, selector=selector, strategy=strategy,
@@ -130,12 +133,12 @@ def find_element(page: Page, anchor: str,
         _store_save(anchor, cached, "store", hit=True, env_id=env_id)
         return {"selector": cached, "strategy": "store"}
 
-    # ② 语义定位：精确 → 去后缀精确 → 包含匹配（均限可见节点）
+    # ② 语义定位：精确 → 去后缀精确（均限可见节点）。
+    #    不再用 :has-text 包含匹配：它常命中容器节点，回写后会导致点击/断言落到整块区域。
     core = _strip_suffix(hint)
     for sel in (
         f":text-is(\"{hint}\"):visible",
         f":text-is(\"{core}\"):visible",
-        f":visible:has-text(\"{core}\")",
     ):
         if _try_selector(page, sel):
             _store_save(anchor, sel, "semantic", hit=True, env_id=env_id)

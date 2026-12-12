@@ -9,11 +9,15 @@
 - **自然语言用例**：中文步骤描述（如 `登录系统`、`进入 系统设置 → 用户管理`、`确认页面正常无报错`），AI Planner 解析为可执行动作；LLM 不可用自动回退规则式解析
 - **视觉理解（VLM）**：截图交给多模态大模型做视觉定位与视觉断言；任意 OpenAI 兼容 VLM 端点均可接入
 - **脚本自愈**：三级定位（知识库命中 → 语义定位 → VLM 视觉重定位），成功自动回写知识库；三级全失败判为功能缺陷，不伪造通过
+- **执行策略**：优先回放已编译脚本；脚本失败按类别决定是否回退自然语言——仅定位失败 / 超时 / 环境失败允许回退，断言失败 / 业务失败直接判失败（脚本总超时可配 `browser.script_timeout_s`，默认 600s）
+- **按需登录**：仅当配置了账号且页面存在登录表单才自动登录，免登 / 已登录环境直接跳过
 - **可视化平台**：web 用例工作台、执行记录、web 环境管理（多套可切换）、web 录制用例、接口管理、APP 工作台、大模型配置、自愈知识库、测试计划
 - **实时投屏**：无头 Chromium + CDP `Page.startScreencast`，云端无物理屏也能实时观看执行过程
-- **AI 生成用例**：需求描述 / 页面探索 / 操作录制三种方式生成用例草稿（人工审核后生效）
-- **App 自动化（双平台统一）**：与 Web 端除大模型配置外相互独立，共用平台；Android（UiAutomator2）/ iOS（XCUITest）同一框架同一用例复用，需 Appium Server
-- **接口测试 + token 全局变量**：纯 HTTP 接口库/场景库；WEB 与 APP 用例均可在自然语言步骤里写 `[接口场景#N] 名称` 嵌入场景执行，登录后 token 存入上下文供 `${token}` 变量替换
+- **AI 生成用例**：需求描述 / 页面探索（可一次勾选多个二级页面）/ 操作录制三种方式生成用例草稿（人工审核后生效）
+- **批量执行可取消**：测试计划支持整次取消与用例间取消检查，执行记录页可对运行中 / 排队中的计划点「停止」
+- **可选访问鉴权**：设置 `AUTOTEST_API_TOKEN` 后 REST 与 WebSocket 均需携带 token；CORS 可用 `AUTOTEST_CORS_ORIGINS` 收紧
+- **App 自动化（双平台统一）**：与 Web 端除大模型配置外相互独立，共用平台；Android（UiAutomator2）/ iOS（XCUITest）同一框架同一用例复用，运行时由工作台随执行请求下发 `platform/device/app`，不落库平台字段，需 Appium Server
+- **接口测试 + token 全局变量**：纯 HTTP 接口库/场景库；WEB 与 APP 用例均可在自然语言步骤里写 `[接口场景#N] 名称` 嵌入场景执行，登录后 token 存入上下文供 `${token}` 变量替换；变量缺失直接判失败，敏感头 / token / 密码自动脱敏，断言失败才重试、HTTP ≥400 硬失败
 - **外部接口**：`POST /api/execution-templates/{id}/run-sync` 供 CI 同步触发测试计划并返回结果
 
 ## 目录结构
@@ -30,10 +34,10 @@ vision-ui-autotest/
 │   ├── vision.py         VLM 视觉定位 / 视觉断言
 │   ├── self_healing.py   三级定位 + 知识库回写
 │   └── crypto.py         API Key 加密落库（Fernet）
-├── core_app/             App 执行内核（可选，Appium 双平台统一）
+├── core_app/             App 执行内核（Appium 双平台统一：Android=UiAutomator2 / iOS=XCUITest）
 ├── platform/
-│   ├── backend/          FastAPI + SQLAlchemy（REST + WebSocket，MySQL/SQLite）
-│   ├── frontend/         Vue3 + Vite4 + Element Plus
+│   ├── backend/          FastAPI + SQLAlchemy（REST + WebSocket，MySQL/SQLite；可选 token 鉴权）
+│   ├── frontend/         Vue3 + Vite4 + Element Plus（`src/apiAuth.js` 统一附加 REST/WS token）
 │   └── worker/           执行 + CDP 投屏 + AI Planner + 探索/录制/脚本编译
 ├── main.py              一键启动器（开发 / 生产模式）
 ├── config.example.yaml   配置模板（复制为 config.yaml 使用）
@@ -95,6 +99,7 @@ sudo python3 main.py --prod
 ```yaml
 browser:
   headless: true                  # 全局无头；PW_HEADLESS 环境变量可覆盖
+  script_timeout_s: 600           # 单条用例脚本回放总超时（秒），超时终止进程树
 login_ready_menus: ["首页", "系统设置"]   # 登录成功判据（按被测站点实际菜单改）
 api:
   token_storage_key: "token"      # 被测站点登录后 token 在 localStorage 的键名
@@ -103,6 +108,8 @@ site:                             # 单机模式回退用；平台模式下由 D
 account:                          # 可选，遗留配置：web 环境不再自动填账号密码，仅供脚本兜底
   username: "${SITE_USERNAME}"   # 敏感值走环境变量注入
   password: "${SITE_PASSWORD}"
+appium:
+  server_url: "http://127.0.0.1:4723"   # APP 自动化（Android/iOS 共用）
 database:
   enabled: false                  # true 用 MySQL，失败/关闭回退本地 SQLite
   host: "${DB_HOST}"
@@ -125,9 +132,7 @@ database:
 - 路径：**`secrets/master.key`**（单个文件，内容就是一行主密钥字符串，无换行也可）。
 - 该目录已在 `.gitignore`：`secrets/`、`*.key`、`.env` 均被忽略，`git status` 看不到，不会被提交。
 - 权限建议 `600`（仅本人可读），目录建议 `700`。
-- 已为本仓库生成本地主密钥，内容：
-  ``
-  **请把它备份到密码管理器**；一旦丢失，已落库的大模型 API Key 将无法解密，需要在页面重新录入。
+- 已为本仓库生成本地主密钥，内容请从 `secrets/master.key` 查看并备份到密码管理器（**不要写入文档或提交**）；一旦丢失，已落库的大模型 API Key 将无法解密，需要在页面重新录入。
 
 ### 生成或更换主密钥
 
@@ -169,11 +174,15 @@ python3 main.py
 
 ## 安全须知（部署前必读）
 
-本平台面向**内网/本机**使用，默认**未开启访问鉴权**：
+本平台面向**内网/本机**使用，**默认未开启访问鉴权**；设置 `AUTOTEST_API_TOKEN` 后启用：
 
-- REST API 与 WebSocket 均无认证，任何能访问端口的人均可查看/执行/删除数据；
-- 请勿将平台端口直接暴露到公网；确需远程访问请套反向代理 + 认证（如 nginx + basic auth）；
-- 截图接口已做目录穿越防护；CORS 默认放开（`allow_origins=["*"]`），公网部署请收敛。
+- **启用方式**：启动前 `export AUTOTEST_API_TOKEN="<自定义长随机串>"`；
+- **REST**：`/api/*` 需带 `Authorization: Bearer <token>` 或 `X-Auth-Token: <token>`；
+- **WebSocket**：需在连接 URL 上带 `?token=<token>`（前端统一由 `src/apiAuth.js` 附加）；
+- **前端**：浏览器 localStorage 键 `vua_api_token` 存同一 token，axios 与 WS 会自动携带；
+- 未设置 token 时保持原行为（任何能访问端口的人均可查看/执行/删除数据）；请勿将端口直接暴露公网，确需远程访问请再套反向代理 + 认证；
+- **CORS**：默认 `["*"]`，可用 `AUTOTEST_CORS_ORIGINS`（逗号分隔）收紧；
+- 截图接口已做目录穿越防护。
 
 ## 外部接口：同步触发测试计划
 
@@ -186,6 +195,7 @@ POST /api/execution-templates/{template_id}/run-sync?timeout=1800
 返回体：`success`（全部通过才为 true）、`run_id`、`status`（passed/failed/error/timeout）、`summary`、`failed_cases` 等。CI 示例：
 
 ```bash
+# 启用 AUTOTEST_API_TOKEN 时追加：-H "Authorization: Bearer $AUTOTEST_API_TOKEN"
 RESP=$(curl -s -X POST http://127.0.0.1:8077/api/execution-templates/1/run-sync)
 echo "$RESP" | jq -e '.success' >/dev/null || { echo "$RESP" | jq '.failed_cases'; exit 1; }
 ```
@@ -198,7 +208,7 @@ echo "$RESP" | jq -e '.success' >/dev/null || { echo "$RESP" | jq '.failed_cases
 - **导航必须校验到达**：点击菜单后用面包屑校验真到目标页，避免假通过
 - **默认只读**：用例只查看/搜索/导出，不提交表单、不新建/删除数据
 - **会话级登录**：每会话登录一次、cookies 复用；登录成功以顶部导航可见为判据
-- **失败自动截图**；数据库现有字段只增不改；用 `@pytest.mark.order(n)` 控制用例顺序
+- **失败自动截图**；数据库现有字段只增不改，废弃结构（`app_env` 等）由启动迁移清理；用 `@pytest.mark.order(n)` 控制用例顺序
 
 ## 用例步骤写法（WEB / APP 通用）
 

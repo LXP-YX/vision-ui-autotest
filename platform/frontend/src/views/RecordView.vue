@@ -50,6 +50,7 @@
 import { ref, onMounted } from 'vue'
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
+import { wsUrl } from '../apiAuth'
 
 const enabled = ref(false)
 const recording = ref(false)
@@ -90,8 +91,7 @@ function mark() {
 }
 
 function openWs(id) {
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-  const sock = new WebSocket(`${proto}://${location.host}/ws/record/${id}`)
+  const sock = new WebSocket(wsUrl(`/ws/record/${id}`))
   ws.value = sock
   sock.onmessage = (ev) => {
     const { kind, payload } = JSON.parse(ev.data)

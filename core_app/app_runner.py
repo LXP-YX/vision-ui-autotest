@@ -86,10 +86,18 @@ def _resolve_app_env(case: dict) -> tuple[Optional[dict], str]:
 
 # ------------------------- 投屏 -------------------------
 
-def _screenshot_jpeg_b64(driver: DeviceDriver) -> str | None:
-    """截图 → JPEG base64（投屏帧用，quality 60 压体积）。失败返回 None。"""
+def _screenshot_jpeg_b64(driver: DeviceDriver, lock=None) -> str | None:
+    """截图 → JPEG base64（投屏帧用，quality 60 压体积）。失败返回 None。
+
+    lock: 可选的会话锁。Appium 一个 session 不支持并发请求，投屏线程与执行线程
+          必须串行访问 driver。
+    """
     try:
-        png = driver.screenshot()
+        if lock is not None:
+            with lock:
+                png = driver.screenshot()
+        else:
+            png = driver.screenshot()
         from PIL import Image
         im = Image.open(io.BytesIO(png))
         if im.mode != "RGB":
@@ -105,25 +113,25 @@ def _screenshot_jpeg_b64(driver: DeviceDriver) -> str | None:
         return None
 
 
-def _push_frame(driver: DeviceDriver, emit: EventCb) -> None:
+def _push_frame(driver: DeviceDriver, emit: EventCb, lock=None) -> None:
     """主动补一帧当前画面（投屏保活用）。"""
-    data = _screenshot_jpeg_b64(driver)
+    data = _screenshot_jpeg_b64(driver, lock)
     if data:
         emit("frame", {"data": data})
 
 
 def _keepalive_loop(driver: DeviceDriver, emit: EventCb, stop: threading.Event,
-                    interval: float = 0.4) -> None:
+                    lock=None, interval: float = 0.4) -> None:
     """保活线程：周期截图推帧，保证执行期间投屏不断流。
 
     与 WEB 端不同——这里每帧都真的截图（无 CDP 推流），interval 取 0.4s
-    折中流畅度与 CPU/带宽。线程只读 driver（各平台驱动的并发截图按最优努力处理，
-    单帧失败静默跳过）。
+    折中流畅度与 CPU/带宽。Appium 同一 session 不支持并发请求，截图与执行动作
+    共用一把可重入锁串行化。
     """
     while not stop.wait(timeout=interval):
         if stop.is_set():
             break
-        _push_frame(driver, emit)
+        _push_frame(driver, emit, lock)
 
 
 # ------------------------- 动作执行 -------------------------
@@ -472,9 +480,12 @@ def run_app_case(case: dict, emit: EventCb = _noop, run_id: int | None = None,
     # 用例变量上下文：接口场景（api_scenario）与之双向共享变量（token 等），跨步骤累积
     ctx: dict = {}
 
+    # Appium 单 session 不支持并发 HTTP 请求：执行动作与投屏截图共用一把可重入锁
+    driver_lock = threading.RLock()
     # 投屏保活线程
     stop = threading.Event()
-    t = threading.Thread(target=_keepalive_loop, args=(driver, emit, stop), daemon=True)
+    t = threading.Thread(target=_keepalive_loop, args=(driver, emit, stop, driver_lock),
+                         daemon=True)
     t.start()
 
     def _check_cancel() -> bool:
@@ -492,36 +503,42 @@ def run_app_case(case: dict, emit: EventCb = _noop, run_id: int | None = None,
             hint = _step_locator_hint(step)
             emit("step", {"index": idx, "text": text, "state": "running"})
             try:
-                detail = _interpret_step(text, driver, emit, env, hint=hint,
-                                         ctx=ctx, cancel_event=cancel_event)
+                with driver_lock:
+                    detail = _interpret_step(text, driver, emit, env, hint=hint,
+                                             ctx=ctx, cancel_event=cancel_event)
                 step_results.append({"index": idx, "text": text, "ok": True, "detail": detail})
                 emit("step", {"index": idx, "text": text, "state": "passed", "detail": detail})
-                _push_frame(driver, emit)
+                _push_frame(driver, emit, driver_lock)
             except Exception as e:  # noqa: BLE001
                 status = "failed"
                 error = f"步骤#{idx}「{text}」失败：{e}"
                 step_results.append({"index": idx, "text": text, "ok": False, "detail": str(e)})
                 emit("step", {"index": idx, "text": text, "state": "failed", "detail": str(e)})
-                _push_frame(driver, emit)
-                shot = _save_shot(driver, f"app_run_{case.get('id', 'x')}_fail_{idx}")
+                _push_frame(driver, emit, driver_lock)
+                shot = _save_shot(driver, f"app_run_{case.get('id', 'x')}_fail_{idx}", driver_lock)
                 if shot:
                     screenshots.append(shot)
                 break
     finally:
         stop.set()
         t.join(timeout=2)
-        _push_frame(driver, emit)  # 结束前补最终画面
-        driver.close()             # iOS：退出 Appium session；Android：无操作
+        with driver_lock:
+            _push_frame(driver, emit, driver_lock)  # 结束前补最终画面
+            driver.close()                          # iOS：退出 Appium session；Android：无操作
 
     emit("done", {"status": status, "error": error})
     return {"status": status, "step_results": step_results,
             "screenshots": screenshots, "error": error}
 
 
-def _save_shot(driver: DeviceDriver, name: str) -> str | None:
+def _save_shot(driver: DeviceDriver, name: str, lock=None) -> str | None:
     """失败截图到 screenshots/platform/，返回相对路径。"""
     try:
-        png = driver.screenshot()
+        if lock is not None:
+            with lock:
+                png = driver.screenshot()
+        else:
+            png = driver.screenshot()
         from PIL import Image
         im = Image.open(io.BytesIO(png))
         shot_dir = load_config().get("screenshot_dir") or "screenshots"

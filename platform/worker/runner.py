@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -563,9 +564,13 @@ def _setup_screencast(context, page):
 def _patch_legacy_script(script_py: str) -> str:
     """对旧编译脚本就地 patch：注入 _current_page 及新版截帧逻辑。
 
-    只在检测到旧版签名时才替换，新脚本不受影响。
+    新版脚本带 `# VUA_SCRIPT_VERSION: 2` 标记，直接跳过，不再走正则改写；
+    仅对无标记的历史脚本按旧签名替换。
     """
     import re as _re
+
+    if "# VUA_SCRIPT_VERSION: 2" in script_py:
+        return script_py
 
     # 1. 注入 _current_page 变量并更新 _run_api_scenario 签名
     if _OLD_RUN_API in script_py:
@@ -625,6 +630,54 @@ def _patch_legacy_script(script_py: str) -> str:
         script_py = _pat.sub(_replace_inner, script_py, count=1)
 
     return script_py
+
+
+def _script_timeout_s() -> float:
+    """脚本子进程总超时（秒），读 config.yaml 的 browser.script_timeout_s。"""
+    try:
+        value = config.get("browser", "script_timeout_s", default=600)
+        return max(30.0, float(value))
+    except Exception:
+        return 600.0
+
+
+def _classify_script_failure(error: str) -> str:
+    """按错误文本归类脚本失败原因，决定是否允许回退自然语言执行。
+
+    - assertion_failed：expect()/断言未通过，是真实缺陷，绝不回退掩盖；
+    - business_failed：业务异常（如接口返回错误），同样不回退；
+    - locator_failed：选择器漂移/元素等待超时，可回退 NL 重定位；
+    - env_failed：站点不可达/浏览器崩溃，可回退（多半仍失败，但保留自愈机会）；
+    - timeout / cancelled：由执行器直接产生。
+    """
+    text = (error or "").strip()
+    low = text.lower()
+    # 环境级失败优先判断（page.goto 超时、连接被拒等）
+    if "page.goto" in low or "net::" in low or "err_connection" in low or "targetclosed" in low:
+        return "env_failed"
+    if "未找到元素" in text or "点击失败" in text:
+        return "locator_failed"
+    if "assertionerror" in low or "assert" in low or "断言" in text or "expect(" in low:
+        return "assertion_failed"
+    if "timeouterror" in low or "timeout" in low or "超时" in text or "选择器" in text:
+        return "locator_failed"
+    return "business_failed"
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """终止脚本子进程（POSIX 下杀掉整个进程组，连带 Playwright 浏览器）。"""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name != "nt":
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        else:
+            proc.kill()
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+        except Exception:
+            pass
 
 
 def _run_playwright_script(
@@ -691,6 +744,10 @@ def _run_playwright_script(
         env["PW_HEADLESS"] = "1"
         env["PW_PROJECT_ROOT"] = str(ROOT)
 
+        popen_kwargs = {}
+        if os.name != "nt":
+            # 独立进程组：取消/超时时可整组杀死，连带 Playwright 浏览器子进程
+            popen_kwargs["start_new_session"] = True
         proc = subprocess.Popen(
             [sys.executable, tmp.name],
             stdout=subprocess.PIPE,
@@ -699,9 +756,12 @@ def _run_playwright_script(
             text=True,
             encoding="utf-8",
             errors="replace",
+            **popen_kwargs,
         )
 
+        import queue as _queue
         import threading as _threading
+        import time as _time
 
         # 保活：缓存子进程最后一帧，每 300ms 重推一次，保证执行期间投屏不断流
         _last_frame: dict = {}
@@ -725,14 +785,44 @@ def _run_playwright_script(
         stderr_thread = _threading.Thread(target=_read_stderr, daemon=True)
         stderr_thread.start()
 
+        # stdout 由独立线程泵入队列，主循环据此同时检查取消信号与总超时，
+        # 避免子进程静默（不输出任何行）时无限阻塞。
+        stdout_q: "_queue.Queue[str | None]" = _queue.Queue()
+
+        def _pump_stdout():
+            try:
+                for line in proc.stdout:
+                    stdout_q.put(line)
+            finally:
+                stdout_q.put(None)
+
+        _threading.Thread(target=_pump_stdout, daemon=True).start()
+
         done_received = False
-        for raw_line in proc.stdout:
-            # 取消信号：立即终止子进程
+        timed_out = False
+        last_running: tuple[int, str] | None = None
+        deadline = _time.monotonic() + _script_timeout_s()
+        while True:
+            # 取消信号：立即终止整个进程组
             if cancel_event and cancel_event.is_set():
-                proc.kill()
+                _kill_process_tree(proc)
                 emit("log", {"msg": "用例执行已被手动停止"})
                 status = "cancelled"
                 error = "手动停止"
+                break
+            remaining = deadline - _time.monotonic()
+            if remaining <= 0:
+                _kill_process_tree(proc)
+                timed_out = True
+                status = "failed"
+                error = f"脚本执行超过总超时（{_script_timeout_s():.0f}s），已强制终止"
+                emit("log", {"msg": error})
+                break
+            try:
+                raw_line = stdout_q.get(timeout=min(0.2, remaining))
+            except _queue.Empty:
+                continue
+            if raw_line is None:
                 break
             raw_line = raw_line.rstrip()
             if not raw_line:
@@ -753,9 +843,13 @@ def _run_playwright_script(
                 text = evt.get("text", "")
                 state = evt.get("state", "")
                 detail = evt.get("detail", "")
-                if state == "passed":
+                if state == "running":
+                    last_running = (idx, text)
+                elif state == "passed":
+                    last_running = None
                     step_results.append({"index": idx, "text": text, "ok": True, "detail": detail})
                 elif state == "failed":
+                    last_running = None
                     step_results.append({"index": idx, "text": text, "ok": False, "detail": detail})
                     if not error:
                         error = f"步骤#{idx}「{text}」失败：{detail}"
@@ -769,12 +863,30 @@ def _run_playwright_script(
 
         _keepalive_stop.set()
         _keepalive_thread.join(timeout=1)
-        proc.wait()
+        if timed_out or status == "cancelled":
+            _kill_process_tree(proc)
+        try:
+            proc.wait(timeout=10)
+        except Exception:  # noqa: BLE001
+            _kill_process_tree(proc)
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
         stderr_thread.join(timeout=2)
+
+        # 脚本异常退出时不会发 step failed 事件：用最后一个 running 步骤补失败证据
+        if status == "failed" and last_running is not None:
+            idx, text = last_running
+            detail = error or "脚本异常退出"
+            step_results.append({"index": idx, "text": text, "ok": False, "detail": detail})
+            emit("step", {"index": idx, "text": text, "state": "failed", "detail": detail})
 
         if not done_received:
             # codegen 生成的脚本没有 emit("done")，用退出码判定
-            if proc.returncode == 0:
+            if status in ("cancelled",) or timed_out:
+                pass
+            elif proc.returncode == 0:
                 status = "passed"
             else:
                 status = "failed"
@@ -790,11 +902,18 @@ def _run_playwright_script(
         except Exception:
             pass
 
+    error_kind = ""
+    if status == "cancelled":
+        error_kind = "cancelled"
+    elif status == "failed":
+        error_kind = "timeout" if timed_out else _classify_script_failure(error)
+
     return {
         "status": status,
         "step_results": step_results,
         "screenshots": screenshots,
         "error": error,
+        "error_kind": error_kind,
     }
 
 
@@ -831,10 +950,23 @@ def run_case(case: dict, emit: EventCb = _noop, run_id: int | None = None,
             if cancel_event and cancel_event.is_set():
                 result["status"] = "cancelled"
                 return result
-            # 任何失败（selector 失效 / 断言失败 / 业务错误）都回退 NL 执行重跑，
-            # NL 成功后从新轨迹重编译脚本（自愈）
-            emit("log", {"msg": f"脚本执行失败，回退自然语言执行并重编译… 原因：{result['error'][:120]}"})
-            result = _run_nl_and_compile_async(case, emit, run_id, cancel_event=cancel_event)
+            kind = result.get("error_kind") or _classify_script_failure(result["error"])
+            # 只有「定位漂移 / 超时 / 环境异常」允许回退 NL 重定位并重编译。
+            # 断言失败/业务失败是真实缺陷，回退可能把它跑成通过（自愈掩盖 Bug），
+            # 因此原样返回失败证据，绝不回退。
+            if kind in ("locator_failed", "timeout", "env_failed"):
+                emit("log", {"msg": f"脚本执行失败（{kind}），回退自然语言执行并重编译… 原因：{result['error'][:120]}"})
+                fallback = _run_nl_and_compile_async(case, emit, run_id, cancel_event=cancel_event)
+                # 保留原始脚本失败证据，便于排查「回退后为何通过」
+                fallback["fallback_from"] = {
+                    "error": result.get("error") or "",
+                    "error_kind": kind,
+                    "step_results": result.get("step_results") or [],
+                }
+                result = fallback
+            else:
+                result["error_kind"] = kind
+                emit("log", {"msg": f"脚本执行失败（{kind}），属于真实缺陷，不回退自然语言执行"})
         return result
 
     # ── 模式2：无脚本，自然语言执行 + 后台编译 ─────────────────────────────
@@ -875,11 +1007,24 @@ def _run_nl_and_compile_async(
 
         context.on("page", _on_new_page)
 
-        # 会话登录一次
+        # 会话登录一次：按需登录。
+        # 平台 web 环境只维护地址、不再保存账号密码；站点可能是免登/已登录状态。
+        # 因此仅在「配置了账号密码」且「页面确实存在登录表单」时才自动填表登录，
+        # 否则直接等待就绪（登录动作交给用例步骤自身）。
         login = LoginPage(page)
         login.open()
-        creds = config.get("account")
-        login.login(creds["username"], creds["password"])
+        creds = config.get("account") or {}
+        username = (creds.get("username") or "").strip()
+        password = (creds.get("password") or "").strip()
+        if username and password and login.has_login_form():
+            emit("log", {"msg": "检测到登录表单且已配置账号，执行自动登录"})
+            login.login(username, password)
+        else:
+            if username and password:
+                emit("log", {"msg": "未检测到登录表单（免登/已登录环境），跳过自动登录"})
+            else:
+                emit("log", {"msg": "未配置账号密码，跳过自动登录，直接等待站点就绪"})
+            login.wait_ready()
         main = MainPage(page)
 
         # 登录过程若产生了新页（一般不会），先清掉，避免误切
@@ -1110,11 +1255,18 @@ def _run_nl_and_compile_async(
 
         _th.Thread(target=_bg_compile, daemon=True).start()
 
+    error_kind = ""
+    if status == "cancelled":
+        error_kind = "cancelled"
+    elif status == "failed":
+        error_kind = _classify_script_failure(error)
+
     return {
         "status": status,
         "step_results": step_results,
         "screenshots": screenshots,
         "error": error,
+        "error_kind": error_kind,
     }
 
 
