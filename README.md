@@ -126,7 +126,7 @@ database:
 - 该目录已在 `.gitignore`：`secrets/`、`*.key`、`.env` 均被忽略，`git status` 看不到，不会被提交。
 - 权限建议 `600`（仅本人可读），目录建议 `700`。
 - 已为本仓库生成本地主密钥，内容：
-  `cEfiTL4ynya9TIixI0aZskDAmp4mCaYCvzN4l52PUGkxCgi5TqPRBndGx0D2aRPl`
+  ``
   **请把它备份到密码管理器**；一旦丢失，已落库的大模型 API Key 将无法解密，需要在页面重新录入。
 
 ### 生成或更换主密钥
